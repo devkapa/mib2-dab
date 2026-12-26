@@ -13,7 +13,7 @@ A unit without DAB still has the whole DAB user interface in its firmware (seen 
 | A real broadcast | not tried yet |
 | In a car | **not tried yet.** Nothing here installs anything |
 | USB driver for the stick on the unit (QNX) | not written; so far the signal comes over the network from `rtl_tcp` |
-| The service that connects the pages in the car | not written; on the emulated unit a stand-in does it |
+| The service that connects the pages in the car (`car/`) | written; on an emulated unit **without** a DAB receiver and with DAB off in its coding: station list, arrows, change of ensemble, silence during a call, FM and back all work. Without a stick the page shows "no reception". Not in a car yet |
 | Processor time on the real unit | not known; estimated from counted instructions only |
 | Radio text, pictures, letters beyond ASCII, classic DAB (MP2) | not yet |
 
@@ -23,6 +23,7 @@ A unit without DAB still has the whole DAB user interface in its firmware (seen 
 - `src/dabaudio.c`: its AAC frames to 16-bit stereo, with [FAAD2](https://github.com/knik0/faad2).
 - `src/dabd.c`: the receiver program. Listens to an `rtl_tcp` server, scans Band III, plays through the unit's `libnvaudio.so`. It takes one-line orders on 127.0.0.1:5393; they are listed at the top of the file.
 - `src/dabbench.c`: decodes a recording and prints stations and processor time.
+- `car/`: `DabRadio.java`, the unit's `DSIDABTuner` service on top of `dabd`, and its test. Java 1.3 class files, built against the class library of your own unit. The hook that makes the HMI read its DAB coding as "Band III" (call `DabRadio.coded(id)` first in the coding reader's `getValue`) changes one of the maker's classes and is therefore described, not included. Off unless a file `wcarhmi.dab` exists; the coding stored in the unit is never written.
 - `test/`: a test transmitter (`dabair`, two ensembles with three stations each, served like `rtl_tcp`; nothing is radiated) and the tests.
 
 ## Try it on a Mac
