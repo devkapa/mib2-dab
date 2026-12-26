@@ -1,4 +1,5 @@
-/* dabd [-p port] [-s address:port] [-a sound route] [-w file] [-o order]: the DAB+ receiver program. Takes the radio signal (2.048 MS/s I/Q) from a server that speaks rtl_tcp,
+/* dabd [-p port] [-s usb | usb:<USB host> | address:port] [-b 0/1] [-a sound route] [-w file] [-o order]: the DAB+ receiver program. Takes the radio signal (2.048 MS/s I/Q) from a USB stick with an RTL2832U
+ * (-s usb; -b 1 feeds an aerial with amplifier through the stick, if it can) or from a server that speaks rtl_tcp,
  * finds the stations of Band III, decodes one and plays it. It is told what to do over 127.0.0.1:<port> (5393), one line each:
  *   scan | tune <kHz> | play <kHz> <station id, hex> | stop | mute 0/1 | list
  * and tells: source 0/1 | scan <kHz> | scan done | ensemble <kHz> <id> <ecc> <name> | station <kHz> <id> <kbit/s> <name> | sync 0/1 <kHz> | playing <kHz> <id> |
@@ -19,6 +20,8 @@
 #include <arpa/inet.h>
 #include "dab.h"
 #include "dabaudio.h"
+#include "stick.h"
+#include "usb/libusb.h"
 #define LOAD(x) __atomic_load_n(&(x), __ATOMIC_ACQUIRE)
 #define STORE(x, v) __atomic_store_n(&(x), v, __ATOMIC_RELEASE)
 static uint32_t ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint32_t)t.tv_sec * 1000u + (uint32_t)t.tv_nsec / 1000000u; }
@@ -33,14 +36,17 @@ static void order(int what, int khz, uint32_t sid) { lock(); o_what = what; o_kh
 
 /* ---- the radio signal: one thread fills the ring, the decoder empties it */
 #define IQN (8u << 20)
-static uint8_t iq[IQN]; static uint32_t iqw, iqr; static int src = -1, linked, now_khz; static uint32_t s_addr_ = 0x7f000001; static int s_port = 1234; static uint32_t dropped;
-static void ask(int c, uint32_t v) { uint8_t b[5] = { (uint8_t)c, (uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v }; if (LOAD(linked)) send(src, b, 5, 0); }
+static uint8_t iq[IQN]; static uint32_t iqw, iqr; static int src = -1, linked, now_khz; static uint32_t s_addr_ = 0x7f000001; static int s_port = 1234; static uint32_t dropped; static int usb, power;
+static void ask(int c, uint32_t v) { if (usb) { if (c == 1) stick_tune(v); return; } uint8_t b[5] = { (uint8_t)c, (uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v }; if (LOAD(linked)) send(src, b, 5, 0); }
 static void addr(struct sockaddr_in *a, uint32_t ip, int port) { memset(a, 0, sizeof *a);
 #ifndef __linux__
   a->sin_len = sizeof *a;
 #endif
   a->sin_family = AF_INET; a->sin_port = htons((uint16_t)port); a->sin_addr.s_addr = htonl(ip); }
+static void from_stick(const uint8_t *b, uint32_t n) { uint32_t w = iqw, at = w % IQN, a = IQN - at; if (IQN - (w - LOAD(iqr)) <= n) { dropped += n; return; } if (a > n) a = n; memcpy(iq + at, b, a); memcpy(iq, b + a, n - a); STORE(iqw, w + n); }
+static void stick_up(void) { STORE(linked, 1); if (LOAD(now_khz)) stick_tune((uint32_t)LOAD(now_khz) * 1000u); tell("source 1\n"); }
 static void *listen_in(void *x) { (void)x;
+  while (usb) { stick_run(DAB_FS, power, from_stick, stick_up); if (LOAD(linked)) { STORE(linked, 0); tell("source 0\n"); } sleep(1); }
   for (;;) { struct sockaddr_in a; uint8_t h[12]; int n = 0, k; static uint8_t waste[65536]; addr(&a, s_addr_, s_port); src = socket(AF_INET, SOCK_STREAM, 0); if (src < 0 || connect(src, (void *)&a, sizeof a)) { if (src >= 0) close(src); sleep(2); continue; }
     while (n < 12 && (k = (int)recv(src, h + n, (size_t)(12 - n), 0)) > 0) n += k; if (n < 12 || memcmp(h, "RTL0", 4)) { close(src); sleep(2); continue; }
     STORE(linked, 1); ask(2, DAB_FS); ask(3, 0); ask(8, 1); if (LOAD(now_khz)) ask(1, (uint32_t)LOAD(now_khz) * 1000u); tell("source 1\n");   /* sample rate, automatic gain */
@@ -104,7 +110,7 @@ static void *work(void *x) { int scan = -1, sel = -1, sync = 0, l_seen = 0; uint
 static void obey(char *l) { char *p = strchr(l, ' '), *q = l; int k; if (p) *p++ = 0; k = p ? atoi(p) : 0; if (p) q = strchr(p, ' ');
   if (!strcmp(l, "scan")) order(O_SCAN, 0, 0); else if (!strcmp(l, "tune") && k > 0) order(O_TUNE, k, 0); else if (!strcmp(l, "play") && k > 0 && q) order(O_PLAY, k, (uint32_t)strtoul(q + 1, 0, 16)); else if (!strcmp(l, "stop")) order(O_STOP, 0, 0); else if (!strcmp(l, "mute")) STORE(muted, k != 0); else if (!strcmp(l, "list")) STORE(list_no, list_no + 1); }
 int main(int c, char **v) { int port = 5393, l, y = 1, i; pthread_t t; struct sockaddr_in a; char b[256]; signal(SIGPIPE, SIG_IGN); A.pcm = heard;
-  for (i = 1; i + 1 < c; i += 2) { if (!strcmp(v[i], "-p")) port = atoi(v[i + 1]); else if (!strcmp(v[i], "-a")) route = v[i + 1]; else if (!strcmp(v[i], "-w")) tofile = v[i + 1]; else if (!strcmp(v[i], "-s")) { char *q = strchr(v[i + 1], ':'); if (q) { *q = 0; s_port = atoi(q + 1); } s_addr_ = ntohl(inet_addr(v[i + 1])); } }
+  for (i = 1; i + 1 < c; i += 2) { if (!strcmp(v[i], "-p")) port = atoi(v[i + 1]); else if (!strcmp(v[i], "-a")) route = v[i + 1]; else if (!strcmp(v[i], "-w")) tofile = v[i + 1]; else if (!strcmp(v[i], "-b")) power = atoi(v[i + 1]) == 1; else if (!strcmp(v[i], "-s") && !memcmp(v[i + 1], "usb", 3)) { usb = 1; if (v[i + 1][3] == ':') usb_path(v[i + 1] + 4); } else if (!strcmp(v[i], "-s")) { char *q = strchr(v[i + 1], ':'); if (q) { *q = 0; s_port = atoi(q + 1); } s_addr_ = ntohl(inet_addr(v[i + 1])); } }
   for (i = 1; i + 1 < c; i += 2) if (!strcmp(v[i], "-o")) obey(v[i + 1]);
   l = socket(AF_INET, SOCK_STREAM, 0); setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &y, sizeof y); addr(&a, 0x7f000001, port); if (l < 0 || bind(l, (void *)&a, sizeof a) || listen(l, 1)) { printf("dabd: port %d is not free\n", port); return 1; }
   if (pthread_create(&t, 0, listen_in, 0) || pthread_create(&t, 0, work, 0) || pthread_create(&t, 0, play, 0)) return 1;
